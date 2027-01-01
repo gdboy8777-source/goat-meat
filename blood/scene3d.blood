@@ -1,0 +1,410 @@
+/// A five-second 3D scene in pure Blood.
+///
+/// Droplets of blood hover in a slowly turning ring above a wet studio floor:
+/// one hero cell in the middle, seven droplets around it, five platelets and two
+/// far satellites. The camera drifts through a 40 degree orbit while the ring
+/// spins, so the clip reads as a real 3D move rather than a turntable.
+///
+/// This file is the scene itself: geometry, camera, lights, a small analytic ray
+/// tracer (`math.Vec3` only, no GPU, no FFI) and a PPM writer. It renders
+/// `N_FRAMES` frames at `WIDTH x HEIGHT` into `frames/`:
+///
+///   blood build bloodscene.main -o /tmp/scene3d
+///   /tmp/scene3d frames
+///   render/make_video.sh frames video/blood-scene-3d.mp4
+///
+/// The shipping numbers here (radii, materials, light powers, camera path) are
+/// the same numbers used by `render/render_scene.py`, which produced the
+/// committed MP4; see `render/README.md` for why the video itself was rendered
+/// by the vectorised Python tracer.
+namespace bloodscene
+
+const WIDTH: u64 = 640
+const HEIGHT: u64 = 360
+const FPS: u64 = 30
+const N_FRAMES: u64 = 150
+const DEG: f32 = 0.017453292
+const TAU: f32 = 6.2831853
+const FOV_Y: f32 = 36.0 * DEG
+const FAR_T: f32 = 1.0e30
+const RAY_EPS: f32 = 1.0e-3
+const FLOOR_ALBEDO: math.Vec3 = math.Vec3 { x: 0.017, y: 0.018, z: 0.022 }
+const FLOOR_SPECULAR: f32 = 0.7
+const FLOOR_SHININESS: f32 = 420.0
+const RING_COUNT: u64 = 7
+const RING_RADIUS: f32 = 2.25
+const RING_TILT: f32 = 13.0 * DEG
+const PLATELET_COUNT: u64 = 5
+const AMBIENT_SKY: math.Vec3 = math.Vec3 { x: 0.014, y: 0.019, z: 0.032 }
+const AMBIENT_BOUNCE: math.Vec3 = math.Vec3 { x: 0.050, y: 0.008, z: 0.010 }
+
+/// One sphere: the only primitive in the scene.
+@derive(Copy)
+pub struct Sphere {
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 0.0
+    pub albedo: math.Vec3 = math.Vec3.ZERO
+    pub specular: f32 = 0.0
+    pub shininess: f32 = 0.0
+    pub reflect: f32 = 0.0
+}
+
+/// A point light with a radius-free falloff (`power / max(d^2, 0.30)`).
+@derive(Copy)
+pub struct Light {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub color: math.Vec3 = math.Vec3.ZERO
+    pub power: f32 = 0.0
+}
+
+/// An orbiting camera, stored as an orthonormal basis.
+@derive(Copy)
+pub struct Camera {
+    pub origin: math.Vec3 = math.Vec3.ZERO
+    pub forward: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    pub right: math.Vec3 = math.Vec3.X
+    pub up: math.Vec3 = math.Vec3.Y
+}
+
+/// Nearest primitive along a ray: `index == std.u64.MAX` means "missed everything".
+@derive(Copy)
+pub struct Hit {
+    pub t: f32 = FAR_T
+    pub index: u64 = std.u64.MAX
+}
+
+// --------------------------------------------------------------------------
+// animation
+// --------------------------------------------------------------------------
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Progress through the clip, eased so the move starts and stops gently.
+fn progress(frame: u64) -> f32 {
+    let u = frame.to_f32() / (N_FRAMES - 1).to_f32()
+    smoothstep(0.0, 1.0, u)
+}
+
+/// The scene at `frame`: one hero cell, a turning tilted ring of droplets, the
+/// platelets that cross the ring, and two dim satellites for depth.
+fn scene_at(frame: u64) -> Vec<Sphere> {
+    let u = frame.to_f32() / (N_FRAMES - 1).to_f32()
+    let spin = -42.0 * DEG * progress(frame)
+    let tilt_c = std.f32.cos(RING_TILT)
+    let tilt_s = std.f32.sin(RING_TILT)
+
+    let spheres = Vec.with_capacity<Sphere>(16)
+
+    spheres.push(Sphere {
+        center: math.Vec3.new(0.0, 1.16 + 0.02 * std.f32.sin(TAU * u), 0.0),
+        radius: 0.82,
+        albedo: math.Vec3.new(0.26, 0.016, 0.024),
+        specular: 1.0,
+        shininess: 340.0,
+        reflect: 0.26,
+    })
+
+    for i in 0..RING_COUNT {
+        let f = i.to_f32()
+        let a = spin + TAU * f / RING_COUNT.to_f32()
+        let bob = 0.10 * std.f32.sin(TAU * u + f * 1.7)
+        let r = RING_RADIUS + 0.08 * std.f32.sin(TAU * u * 1.5 + f)
+        let lx = r * std.f32.cos(a)
+        let lz = r * std.f32.sin(a)
+        spheres.push(Sphere {
+            center: math.Vec3.new(lx * tilt_c, 1.22 + lx * tilt_s + bob, lz),
+            radius: 0.40 + 0.025 * std.f32.sin(f * 2.1),
+            albedo: math.Vec3.new(0.46, 0.022, 0.028),
+            specular: 1.0,
+            shininess: 280.0,
+            reflect: 0.18,
+        })
+    }
+
+    for i in 0..PLATELET_COUNT {
+        let f = i.to_f32()
+        let a = -spin * 1.6 + TAU * f / PLATELET_COUNT.to_f32() + 0.6
+        let r = 2.95 + 0.22 * std.f32.sin(TAU * u + f * 2.4)
+        let y = 0.55 + 1.15 * (0.5 + 0.5 * std.f32.sin(TAU * u * 0.9 + f * 1.1))
+        spheres.push(Sphere {
+            center: math.Vec3.new(r * std.f32.cos(a), y, r * std.f32.sin(a)),
+            radius: 0.145,
+            albedo: math.Vec3.new(0.74, 0.055, 0.055),
+            specular: 1.0,
+            shininess: 420.0,
+            reflect: 0.10,
+        })
+    }
+
+    spheres.push(Sphere {
+        center: math.Vec3.new(6.4, 2.9, 4.6),
+        radius: 0.30,
+        albedo: math.Vec3.new(0.26, 0.020, 0.024),
+        specular: 0.9,
+        shininess: 200.0,
+        reflect: 0.05,
+    })
+    spheres.push(Sphere {
+        center: math.Vec3.new(-5.6, 3.6, 3.8),
+        radius: 0.22,
+        albedo: math.Vec3.new(0.26, 0.020, 0.024),
+        specular: 0.9,
+        shininess: 200.0,
+        reflect: 0.05,
+    })
+
+    spheres
+}
+
+fn lights() -> Vec<Light> {
+    let lights = Vec.with_capacity<Light>(3)
+    lights.push(Light {
+        position: math.Vec3.new(-5.2, 8.4, 4.6),
+        color: math.Vec3.new(1.0, 0.95, 0.90),
+        power: 340.0,
+    })
+    lights.push(Light {
+        position: math.Vec3.new(2.4, 4.6, 4.9),
+        color: math.Vec3.new(1.0, 0.14, 0.09),
+        power: 190.0,
+    })
+    lights.push(Light {
+        position: math.Vec3.new(3.4, 1.4, -4.6),
+        color: math.Vec3.new(0.30, 0.44, 0.86),
+        power: 26.0,
+    })
+    lights
+}
+
+/// Camera path: a 38 degree orbit that closes in slightly, looking at the ring.
+fn camera_at(frame: u64) -> Camera {
+    let ease = progress(frame)
+    let ang = (-122.0 + 38.0 * ease) * DEG
+    let dist = 10.4 - 1.0 * ease
+    let origin = math.Vec3.new(
+        dist * std.f32.cos(ang),
+        3.15 + 0.35 * ease,
+        dist * std.f32.sin(ang),
+    )
+    let target = math.Vec3.new(0.0, 1.18, 0.0)
+    let forward = target.sub(origin).normalize_or_zero()
+    let right = forward.cross(math.Vec3.Y).normalize_or_zero()
+    Camera { origin, forward, right, up: right.cross(forward) }
+}
+
+// --------------------------------------------------------------------------
+// rays
+// --------------------------------------------------------------------------
+
+fn primary_ray(cam: Camera, px: u64, py: u64) -> math.Vec3 {
+    let aspect = WIDTH.to_f32() / HEIGHT.to_f32()
+    let tan_half = std.f32.tan(FOV_Y * 0.5)
+    let sx = ((px.to_f32() + 0.5) / WIDTH.to_f32() * 2.0 - 1.0) * tan_half * aspect
+    let sy = (1.0 - (py.to_f32() + 0.5) / HEIGHT.to_f32() * 2.0) * tan_half
+    cam.forward.add(cam.right.scale(sx)).add(cam.up.scale(sy)).normalize_or_zero()
+}
+
+fn intersect_spheres(origin: math.Vec3, dir: math.Vec3, spheres: [Sphere]) -> Hit {
+    let best = Hit {}
+    for i in 0..spheres.len() {
+        let s = spheres[i]
+        let oc = origin.sub(s.center)
+        let b = oc.dot(dir)
+        let c = oc.length_sq() - s.radius * s.radius
+        let disc = b * b - c
+        if disc > 0.0 {
+            let sq = std.f32.sqrt(disc)
+            let t0 = -b - sq
+            let t1 = -b + sq
+            let t = if t0 > RAY_EPS { t0 } else { t1 }
+            if t > RAY_EPS && t < best.t {
+                best = Hit { t, index: i }
+            }
+        }
+    }
+    best
+}
+
+/// The wet floor is the plane `y = 0`.
+fn floor_t(origin: math.Vec3, dir: math.Vec3) -> f32 {
+    if dir.y > -1.0e-6 {
+        return FAR_T
+    }
+    let t = -origin.y / dir.y
+    if t > RAY_EPS { t } else { FAR_T }
+}
+
+fn occluded(point: math.Vec3, dir: math.Vec3, max_dist: f32, spheres: [Sphere]) -> bool {
+    let origin = point.add(dir.scale(2.0e-3))
+    for i in 0..spheres.len() {
+        let s = spheres[i]
+        let oc = origin.sub(s.center)
+        let b = oc.dot(dir)
+        let c = oc.length_sq() - s.radius * s.radius
+        let disc = b * b - c
+        if disc > 0.0 {
+            let sq = std.f32.sqrt(disc)
+            let t0 = -b - sq
+            let t1 = -b + sq
+            if (t0 > RAY_EPS && t0 * t0 < max_dist) || (t0 <= RAY_EPS && t1 > RAY_EPS) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// --------------------------------------------------------------------------
+// shading
+// --------------------------------------------------------------------------
+
+/// Dark polished floor with a faint one-unit grid that fades into the darkness.
+fn floor_albedo(p: math.Vec3) -> math.Vec3 {
+    let fx = std.f32.abs(p.x - std.f32.round(p.x))
+    let fz = std.f32.abs(p.z - std.f32.round(p.z))
+    let lx = fx / 0.03
+    let lz = fz / 0.03
+    let line = std.f32.max(std.f32.exp(-(lx * lx)), std.f32.exp(-(lz * lz)))
+    let r = std.f32.sqrt(p.x * p.x + p.z * p.z)
+    let fade = std.f32.max(1.0 - r / 10.0, 0.0)
+    FLOOR_ALBEDO.scale(1.0 + 1.10 * line * fade)
+}
+
+/// Blinn-Phong diffuse and specular with a Schlick Fresnel split, one hard
+/// shadow ray per light.
+fn shade(point: math.Vec3, normal: math.Vec3, view: math.Vec3, albedo: math.Vec3,
+         specular: f32, shininess: f32, spheres: [Sphere], lights: [Light]) -> math.Vec3 {
+    let col = math.Vec3.ZERO
+    let ndotv = std.f32.clamp(-normal.dot(view), 0.0, 1.0)
+    let fres = 0.04 + 0.96 * std.f32.pow(1.0 - ndotv, 5.0)
+    for i in 0..lights.len() {
+        let light = lights[i]
+        let to_light = light.position.sub(point)
+        let dist_sq = to_light.length_sq()
+        let ldir = to_light.normalize_or_zero()
+        let ndotl = std.f32.max(normal.dot(ldir), 0.0)
+        if ndotl > 0.0 && !occluded(point, ldir, dist_sq, spheres) {
+            let atten = light.power / std.f32.max(dist_sq, 0.30)
+            let half = ldir.sub(view).normalize_or_zero()
+            let ndoth = std.f32.max(normal.dot(half), 0.0)
+            let lobe = std.f32.pow(ndoth, shininess) * specular * 0.55
+            let diffuse = albedo.scale((1.0 - fres) * ndotl * atten)
+            let glossy = light.color.scale(lobe * atten)
+            col = col.add(light.color.mul(diffuse)).add(glossy)
+        }
+    }
+    let up = std.f32.clamp(normal.y * 0.5 + 0.5, 0.0, 1.0)
+    let ambient = AMBIENT_SKY.scale(up).add(AMBIENT_BOUNCE.scale(1.0 - up))
+    col.add(albedo.mul(ambient))
+}
+
+fn background(dirs: math.Vec3) -> math.Vec3 {
+    let y = std.f32.clamp(dirs.y * 0.5 + 0.5, 0.0, 1.0)
+    let col = math.Vec3.new(0.030, 0.022, 0.027).scale(1.0 - y)
+        .add(math.Vec3.new(0.014, 0.016, 0.026).scale(y))
+    let glow_dir = math.Vec3.new(0.10, 0.10, 1.0).normalize_or_zero()
+    let d = std.f32.clamp(dirs.dot(glow_dir), 0.0, 1.0)
+    col.add(math.Vec3.new(0.085, 0.012, 0.015).scale(std.f32.pow(d, 9.0)))
+}
+
+// --------------------------------------------------------------------------
+// tracing: one bounce of reflection, plus distance haze
+// --------------------------------------------------------------------------
+
+fn trace(cam: Camera, origin: math.Vec3, dir: math.Vec3, spheres: [Sphere],
+         lights: [Light], depth: u64) -> math.Vec3 {
+    let hit = intersect_spheres(origin, dir, spheres)
+    let t_floor = floor_t(origin, dir)
+    let t = std.f32.min(hit.t, t_floor)
+    if t >= FAR_T {
+        return background(dir)
+    }
+
+    let point = origin.add(dir.scale(t))
+    let is_sphere = hit.t < t_floor
+    let normal = if is_sphere {
+        point.sub(spheres[hit.index].center).normalize_or_zero()
+    } else {
+        math.Vec3.Y
+    }
+    let albedo = if is_sphere {
+        spheres[hit.index].albedo
+    } else {
+        floor_albedo(point)
+    }
+    let specular = if is_sphere { spheres[hit.index].specular } else { FLOOR_SPECULAR }
+    let shininess = if is_sphere { spheres[hit.index].shininess } else { FLOOR_SHININESS }
+    let reflect = if is_sphere { spheres[hit.index].reflect } else { 0.68 }
+
+    let direct = shade(point, normal, dir, albedo, specular, shininess, spheres, lights)
+
+    let ndotv = std.f32.clamp(-normal.dot(dir), 0.0, 1.0)
+    let fres = 0.04 + 0.96 * std.f32.pow(1.0 - ndotv, 5.0)
+    let weight = std.f32.clamp(reflect + (1.0 - reflect) * fres, 0.0, 1.0)
+
+    let bounce = if depth < 1 {
+        let mirrored = dir.sub(normal.scale(2.0 * dir.dot(normal))).normalize_or_zero()
+        trace(cam, point.add(normal.scale(3.0e-3)), mirrored, spheres, lights, depth + 1).scale(0.8)
+    } else {
+        background(dir)
+    }
+
+    let lit = direct.add(bounce.scale(weight))
+    let fog = 1.0 - std.f32.exp(-t * 0.011)
+    lit.scale(1.0 - fog).add(background(dir).scale(fog))
+}
+
+// --------------------------------------------------------------------------
+// output
+// --------------------------------------------------------------------------
+
+fn frame_path(frame: u64) -> str {
+    let out = "frames/frame_"
+    let place = 1000
+    while place > 0 {
+        out.push(std.text.show((frame / place) % 10))
+        place /= 10
+    }
+    out.push(".ppm")
+    out
+}
+
+fn quantize(x: f32) -> u8 {
+    let v = std.f32.clamp(x, 0.0, 1.0)
+    (std.f32.pow(v, 1.0 / 2.2) * 255.0 + 0.5).to_u8()
+}
+
+/// Render every frame to `frames/frame_NNNN.ppm` as binary PPM (P6).
+fn render_frames() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("frames")?
+    let lights = lights()
+    for frame in 0..N_FRAMES {
+        let spheres = scene_at(frame)
+        let cam = camera_at(frame)
+        let out = std.bytes.Bytes.with_capacity(WIDTH * HEIGHT * 3 + 32)
+        out.push_str("P6\n${WIDTH} ${HEIGHT}\n255\n")
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let dir = primary_ray(cam, x, y)
+                let rgb = trace(cam, cam.origin, dir, spheres.view_of(), lights.view_of(), 0)
+                out.push_byte(quantize(rgb.x))
+                out.push_byte(quantize(rgb.y))
+                out.push_byte(quantize(rgb.z))
+            }
+        }
+        std.sys.Fs.write(frame_path(frame), std.bytes.Bytes.into_vec(move out))?
+        std.sys.Stdio.eprintln("scene3d: frame $frame of $N_FRAMES at $FPS fps")?
+    }
+}
+
+/// Exit `0` when every frame is on disk, `2` when a write failed.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let done = try render_frames()
+    if done.is_err() {
+        return 2
+    }
+    0
+}

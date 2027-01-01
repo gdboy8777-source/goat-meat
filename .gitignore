@@ -1,0 +1,6 @@
+# rendered intermediates — the committed deliverable is video/blood-scene-3d.mp4
+frames/
+render/frames/
+*.ppm
+
+__pycache__/
