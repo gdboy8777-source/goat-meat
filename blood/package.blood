@@ -1,0 +1,17 @@
+/// The Blood side of the clip.
+///
+/// `blood/scene3d.blood` is a self-contained 5-second 3D scene: it ray traces
+/// 150 frames (30 fps) of blood droplets hovering over a wet studio floor and
+/// writes them as binary PPM (P6) files, ready for `render/make_video.sh`.
+///
+///   blood build bloodscene.main -o /tmp/scene3d
+///   /tmp/scene3d frames
+///   render/make_video.sh frames video/blood-scene-3d.mp4
+Package {
+    name: "bloodscene"
+    src: "."
+    entry: "bloodscene.main"
+    deps: [
+        Dep { name: "math" }
+    ]
+}
